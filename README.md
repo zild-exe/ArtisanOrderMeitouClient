@@ -14,16 +14,16 @@ An unofficial native MeitouClient port of **Artisan Order** (`BlacksmithOrdersMe
 
 ## New & Modified Features
 
-- **Native Meitou GPU UI:** Built directly on `MeitouUi` (`HoldPause: false`) so Cats and order progress update live without closing the window.
-- **Real Kenshi item icons:** Shows actual weapon and armour icons in Catalogue, Basket, Confirmation, and Order Details (weapons in full view; armour corrected to true inventory footprint aspect ratio to prevent squishing).
-- **Large-order lag fix:** Separates active orders from bounded finished history (`AutoPruneHistory`), uses O(1) death observation, caches filtered catalogs and trade capabilities, caches item base values with `ConcurrentDictionary`, and skips redundant snapshot rebuilds.
-- **Configurable pricing, crafting & queue settings:** Adds Meitou Mod Settings for `PriceMultiplier`, `TimeMultiplier`, `SeriesExtraFactor`, `MaxQuantityPerLine` (up to `50`), and `ConcurrentOrdersPerArtisan` (`1–20`, FIFO queue).
-- **Auto-equip on claim:** Equips claimed weapons and armour into empty equipment slots first before placing overflow or extra copies in inventory/backpack.
-- **Live countdown & time-cheat support:** Displays real-time remaining time in hours and minutes (`h` / `min`), properly handles Meitou time-cheat fast-forward (chaining leftover queue time) and rewind.
-- **Improved catalogue browsing:** Live keyboard search (`Search equipment`), fixed `AttachSlot` armour categorization (`Body armour`, `Trousers`, `Helmets`, etc.), scrollable floating quality dropdown that does not scroll or dim the background, and configurable pagination (`30` rows/page default).
-- **Clear order feedback:** Optimistic Cats and `In progress` updates on order placement, full-width quality text in Order Details, and dark green progress bar for `Collected` orders.
-- **Clean dialogue flow:** Detects Armoursmith/Weaponsmith shops from live trade data (no name heuristics) and auto-closes the dialogue window when opening the panel.
-- **Safer save persistence:** Uses framed binary save data (`BOM1` via `IModSaveData`) inside `meitou-mods/blacksmith-orders.dat` with per-record corruption recovery, plus `Import` recovery for active orders.
+- **Live native UI:** Cats and order progress update in real time without closing the window.
+- **Real item icons:** Displays actual weapon and armour icons with corrected proportions (no squished armour or cropped weapons).
+- **Smoother with many orders:** Automatically limits old completed history and caches data to prevent lag in long saves.
+- **Customizable crafting rules:** Adjust price multiplier, crafting speed, bulk time cost, max quantity per item, and how many orders an artisan works on at once from Mod Settings.
+- **Auto-equip on claim:** Equips claimed weapons and armour into empty slots automatically before putting extras in your inventory.
+- **Live countdown & time-cheat support:** Shows remaining time in hours and minutes, and works properly when forwarding or rewinding time in Meitou.
+- **Easier browsing:** Search by name, fixed armour categories, scrollable quality dropdown (without dimming or scrolling the list behind it), and 30 items per page by default.
+- **Clearer order view:** Full quality text in Order Details and a dark green progress bar for collected orders.
+- **Cleaner shop dialogue:** Only shows order options on real Armoursmith and Weaponsmith NPCs, and closes the dialogue box automatically when opening the catalogue.
+- **Safer saves:** Keeps mod order data separate from vanilla save files, protects against corrupted entries, and lets you transfer active orders after an import.
 
 ## Requirements
 
@@ -38,46 +38,30 @@ An unofficial native MeitouClient port of **Artisan Order** (`BlacksmithOrdersMe
 
 ## How to Use
 
-1. Speak to an **Armoursmith** or **Weaponsmith** NPC and choose the order dialogue option.
-2. Pick items, quality/model, and quantity, then add them to your **Basket** and confirm the order.
-3. Track crafting time in **My Orders** (dark green bar = collected) and claim completed gear from the same artisan.
+- Speak to an **Armoursmith** or **Weaponsmith** NPC and select the order dialogue option.
+- Pick the gear you want, set its quality and quantity, add it to your **Basket**, and confirm the order.
 
 ## Mod Settings (`Settings -> Mods -> BlacksmithOrdersMeitou`)
 
-| Group | Setting | Default |
-| :--- | :--- | :--- |
-| General | Language | `auto` (`en`, `fr`, `pl`, `ru`) |
-| General | Notify when order ready | `On` |
-| General | Require researched blueprints | `On` |
-| General | Auto-equip claimed gear | `On` |
-| Pricing & Crafting | Price multiplier | `1.25` (+25%) |
-| Pricing & Crafting | Crafting time multiplier | `1.0` |
-| Pricing & Crafting | Bulk quantity time factor | `0.75` |
-| Pricing & Crafting | Max quantity per line | `10` |
-| Pricing & Crafting | Concurrent orders per artisan | `1` (FIFO) |
-| Performance | Auto-prune finished history | `On` |
-| Performance | Max history per artisan | `30` |
-| Performance | Max total history | `150` |
-| Performance | Rows per page | `30` |
-| Performance | Clear completed history | Button |
+### General
+- **Language** — Interface language (`auto`, `en`, `fr`, `pl`, `ru`). `auto` follows your game language. *(Default: `auto`)*
+- **Notify when order ready** — Posts a notification message when an artisan finishes your full order. *(Default: `On`)*
+- **Require researched blueprints** — When enabled, only shows items unlocked by your research (original rule). Disable to order all craftable gear immediately. *(Default: `On`)*
+- **Auto-equip claimed gear** — Equips claimed weapons and armour into empty equipment slots first before placing overflow or extra copies in your inventory. *(Default: `On`)*
 
-## Repository Layout
+### Pricing & Crafting
+- **Price multiplier** — Scales the base item price (`0.1`–`5.0`). `1.25` adds a +25% service fee (original rule). *(Default: `1.25`)*
+- **Crafting time multiplier** — Scales crafting duration (`0.05`–`5.0`). `1.0` uses the original 6–24h tiers; lower values craft faster. *(Default: `1.0`)*
+- **Bulk quantity time factor** — Extra duration fraction added per additional copy of the same item (`0.0`–`1.0`). `0.75` adds +75% per extra copy. *(Default: `0.75`)*
+- **Max quantity per line** — Maximum copies allowed per item and quality in a single order (`1`–`50`). *(Default: `10`)*
+- **Concurrent orders per artisan** — How many orders each artisan crafts at the same time (`1`–`20`). `1` keeps the original FIFO queue. *(Default: `1`)*
 
-```text
-.
-├── meitou.json              # MeitouClient mod manifest (apiVersion: 7)
-├── build.ps1                # 1-click build & package script (auto-picks latest Meitou version)
-├── ARCHITECTURE.md          # Developer guide (file map, data flow, invariants, edit guide)
-├── workshop_preview.png     # Steam Workshop / README cover image
-├── src/                     # C# source code (.NET 11)
-│   └── BlacksmithOrdersMeitou.csproj
-├── assets/                  # Non-code mod assets copied into releases
-│   ├── BlacksmithOrdersMeitou.mod
-│   ├── Localization/        # en, fr, pl, ru
-│   └── gui/                 # Surface, workshop, emblem, and icon PNGs
-└── release/                 # Git-ignored packaged mod output
-    └── BlacksmithOrdersMeitou/
-```
+### Performance
+- **Auto-prune finished history** — Automatically drops the oldest collected/lost orders to prevent lag and save bloat. *(Default: `On`)*
+- **Max history per artisan** — Maximum collected/lost orders kept per artisan (`5`–`500`, shown when auto-prune is on). *(Default: `30`)*
+- **Max total history** — Maximum collected/lost orders kept across all artisans (`10`–`2000`, shown when auto-prune is on). *(Default: `150`)*
+- **Rows per page** — Limits how many catalogue items or orders are drawn per page for smooth FPS (`5`–`100`). *(Default: `30`)*
+- **Clear completed history** — Button that immediately removes all collected and lost orders from the current save.
 
 ## Build & Package
 
