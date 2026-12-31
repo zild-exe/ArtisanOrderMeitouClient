@@ -5,12 +5,14 @@
 ## Credits
 
 - **Original mod:**\
-  *Artisan Order / Blacksmith Orders* (Steam Workshop `3812554509`, spun off from *The Mercenarie* `3798671709`) by **Maitre LaBuz**.
+  [Artisan Order](https://steamcommunity.com/sharedfiles/filedetails/?id=3812554509) by **Maitre LaBuz**.
 - **MeitouClient port:**\
   Unofficial native C# code-mod port written for MeitouClient (no RE_Kenshi plugin or original DLL required).
 - Original localization strings (`en`, `fr`, `pl`, `ru`) and GUI textures are sourced from the original mod.
 
 ---
+
+> If the original author (**Maitre LaBuz**) would like this repository or port taken down, mention it and this repo will be removed.
 
 An unofficial native MeitouClient port of **Artisan Order** (`BlacksmithOrdersMeitou`), allowing you to commission custom weapons and armour directly from Armoursmith and Weaponsmith NPCs.
 
