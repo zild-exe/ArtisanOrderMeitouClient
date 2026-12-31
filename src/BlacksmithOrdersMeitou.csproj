@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>BlacksmithOrdersMeitou</AssemblyName>
+    <RootNamespace>BlacksmithOrdersMeitou</RootNamespace>
+    <Version>1.0.0</Version>
+    <!-- Point this to your MeitouClient version folder or pass -p:MeitouDir=... -->
+    <MeitouDir Condition="'$(MeitouDir)' == ''">D:\Games\Modding\Meitou\versions\0.60.0</MeitouDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="$(MeitouDir)\MeitouClient.dll" Private="false" />
+    <Reference Include="$(MeitouDir)\Meitou.Simulation.dll" Private="false" />
+    <Reference Include="$(MeitouDir)\Meitou.Data.dll" Private="false" />
+    <Reference Include="$(MeitouDir)\Meitou.Core.dll" Private="false" />
+  </ItemGroup>
+
+</Project>

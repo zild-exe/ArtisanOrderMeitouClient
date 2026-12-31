@@ -1,0 +1,13 @@
+{
+  // Native MeitouClient port of Blacksmith Orders (RE_Kenshi).
+  // apiVersion 7 is the lowest API that provides MeitouUi.AddPanel.
+  // No gameVersion lock: loads on older and newer Meitou releases that support API 7+.
+  // If a future Meitou update breaks a public API we use, Meitou disables only this mod safely with a line in log.txt.
+  "id": "blacksmith-orders",
+  "version": "1.0.0",
+  "apiVersion": 7,
+  "assemblies": [
+    "BlacksmithOrdersMeitou.dll"
+  ],
+  "entry": "BlacksmithOrdersMeitou.BlacksmithOrdersMod"
+}

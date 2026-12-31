@@ -1,0 +1,16 @@
+# Build artifacts
+bin/
+obj/
+release/
+
+# IDE / OS noise
+.vs/
+.vscode/
+*.user
+*.suo
+*.log
+.DS_Store
+Thumbs.db
+
+# Steam Workshop generated metadata
+_*.info
