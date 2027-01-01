@@ -38,22 +38,37 @@ An unofficial native MeitouClient port of **Artisan Order** (`BlacksmithOrdersMe
   Only shows order options on real Armoursmith and Weaponsmith NPCs, and closes the dialogue box automatically when opening the catalogue.
 - **Safer saves:**\
   Keeps mod order data separate from vanilla save files, protects against corrupted entries, and lets you transfer active orders after an import.
+- **Multiplayer support (not tested yet):**\
+  Added host/client sync (API 9+), server-enforced economy/crafting settings, per-faction wallets and research, and anti-exploit validation (range, ownership, alive/conscious checks, and grade/price verification).
 
 ## Requirements
 
-- **MeitouClient** supporting code-mod **`apiVersion: 7`** or newer (no hard `gameVersion` upper cap).
-- No RE_Kenshi plugin or original `BlacksmithOrders.dll` is required.
+- **Requires:** A recent version of MeitouClient (API 9+). It may not work on older versions, and future Meitou updates should keep working as long as they don't break/change the mod APIs it uses.
+- **No RE_Kenshi required.** The original Workshop mod does not need to be enabled.
 
 ## Installation
 
-1. Download the latest release package and copy the `BlacksmithOrdersMeitou` folder into `<Kenshi>\mods\`.
+1. Subscribe on [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3867112164), or download the latest release package and copy the `BlacksmithOrdersMeitou` folder into `<Kenshi>\mods\`.
 2. Enable `BlacksmithOrdersMeitou` in **Meitou Launcher**.
-3. Configure options under **Settings -> Mods -> BlacksmithOrdersMeitou**.
 
 ## How to Use
 
+To see and order an item in a vendor's catalog, you need to unlock its research first.
+If you'd rather order anything right away without researching, just turn off "Require researched blueprints" in Settings -> Mods -> BlacksmithOrdersMeitou.
+
 - Speak to an **Armoursmith** or **Weaponsmith** NPC and select the order dialogue option.
 - Pick the gear you want, set its quality and quantity, add it to your **Basket**, and confirm the order.
+
+## Multiplayer Notes
+
+**WORKS ON MULTIPLAYER (NOT TESTED).**
+
+- **How it works:**\
+  Each faction keeps its own money, unlocked research, and orders, and you need to be near the artisan to place or collect an order.
+- **Host / server controls:**\
+  Price, crafting time, research requirement, max quantity, concurrent orders, notifications, and history limits (plus the Clear history button) are set by the host and apply to everyone.
+- **Players control:**\
+  Each player can still pick their own Language, Rows per page, and Auto-equip on claim without affecting anyone else.
 
 ## Mod Settings (`Settings -> Mods -> BlacksmithOrdersMeitou`)
 
@@ -65,7 +80,7 @@ An unofficial native MeitouClient port of **Artisan Order** (`BlacksmithOrdersMe
 - **Require researched blueprints:**\
   When enabled, only shows items unlocked by your research (original rule). Disable to order all craftable gear immediately. *(Default: `On`)*
 - **Auto-equip claimed gear:**\
-  Equips claimed weapons and armour into empty equipment slots first before placing overflow or extra copies in your inventory. *(Default: `On`)*
+  Equips claimed weapons and armour into empty equipment slots first before placing overflow or extra copies in your inventory. *(Default: `On`, client-side)*
 
 ### Pricing & Crafting
 - **Price multiplier:**\
@@ -89,7 +104,7 @@ An unofficial native MeitouClient port of **Artisan Order** (`BlacksmithOrdersMe
 - **Rows per page:**\
   Limits how many catalogue items or orders are drawn per page for smooth FPS (`5`-`100`). *(Default: `30`)*
 - **Clear completed history:**\
-  Button that immediately removes all collected and lost orders from the current save.
+  Button that immediately removes all collected and lost orders from the current save. *(Host only in multiplayer)*
 
 ## Build & Package
 

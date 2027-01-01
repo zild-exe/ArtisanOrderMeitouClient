@@ -1,8 +1,10 @@
+using System.Numerics;
 using Meitou.Data.Fcs;
 using Meitou.Modding;
 using Meitou.Simulation;
 using Meitou.Simulation.Bodies;
 using Meitou.Simulation.Items;
+using Meitou.Simulation.Player;
 using Meitou.Simulation.Population;
 
 namespace BlacksmithOrdersMeitou;
@@ -25,13 +27,13 @@ public sealed record UiOrderState(
 
 /// <summary>
 /// Core simulation system for Blacksmith Orders.
-/// Performance guarantees:
-/// - Only artisans with queued/in-production orders are checked in throttled SlowWorld (~4x/game hour).
-/// - Finished orders live in a bounded history list (configurable in Mod Settings) so saves and UI stay fast.
-/// - Artisan deaths are handled in O(1) via ICharacterDeathObserver with zero world scanning.
-/// - Active/history views are published as immutable snapshots for lock-free native UI rendering.
+/// Supports both singleplayer and Meitou multiplayer (API 9 networked commands + ISnapshotSource replication):
+/// - Per-faction order ownership, wallet deduction, research checks, notifications, and history pruning.
+/// - Strict server-side validation: distance to artisan, alive/conscious checks, seat ownership,
+///   grade/model whitelist, line/qty bounds, recomputed pricing, and host-only settings/clear-history.
+/// - Performance: throttled SlowWorld (~4x/game hour), bounded history, O(1) death observer, immutable snapshots.
 /// </summary>
-public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorldReady, ICharacterDeathObserver
+public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorldReady, ICharacterDeathObserver, ISnapshotSource
 {
     readonly ModLocale _locale;
     readonly CatalogCache _catalog;
@@ -47,17 +49,15 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
     long _nextOrderId = 1;
     double _nextCheckHour;
     double _lastObservedHour = double.NaN;
-    long _lastPublishedResearchVersion = -1;
+    long _lastSnapshotSig = long.MinValue;
     bool _lastPublishedRequireResearch = true;
-    long _lastPublishedCats = -1;
     int _lastShopSquadCount = -1;
     bool _dirty = true;
     int _uiVersion;
 
-    // Settings synced serially via SyncSettingsCommand so simulation stays deterministic.
+    // Settings synced serially via host-only SyncSettingsCommand so simulation stays deterministic.
     bool _notifyOnReady = true;
     bool _requireResearchedRecipes = true;
-    bool _autoEquipOnCollect = true;
     double _priceMultiplier = OrderRules.ServiceMarkupFactor;
     double _timeMultiplier = OrderRules.DefaultTimeMultiplier;
     double _seriesExtraFactor = OrderRules.DefaultSeriesExtraFactor;
@@ -70,8 +70,9 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
     // Cached shop trades per squad id so dialogue hook does zero world access and zero Barman false-positives.
     readonly Dictionary<int, (bool Armour, bool Weapon)> _squadTradesCache = [];
 
-    // Thread-safe immutable snapshot for UI thread.
+    // Thread-safe immutable snapshots for UI thread and multiplayer replication.
     UiOrderState _uiState = new(0, [], [], new Dictionary<int, (bool, bool)>(), [], [], [], new(0, 0, 0, 0), 0, 0);
+    OrderNetworkSnapshot? _networkSnapshot;
 
     public OrderSystem(
         ModLocale locale,
@@ -86,7 +87,6 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
         _log = log;
         _notifyOnReady = initialSettings.NotifyOnReady;
         _requireResearchedRecipes = initialSettings.RequireResearchedRecipes;
-        _autoEquipOnCollect = initialSettings.AutoEquipOnCollect;
         _priceMultiplier = Math.Clamp(initialSettings.PriceMultiplier, 0.1f, 5.0f);
         _timeMultiplier = Math.Clamp(initialSettings.TimeMultiplier, 0.05f, 5.0f);
         _seriesExtraFactor = Math.Clamp(initialSettings.SeriesExtraFactor, 0.0f, 1.0f);
@@ -99,6 +99,9 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
 
     public UiOrderState UiState => Volatile.Read(ref _uiState);
     public CatalogCache Catalog => _catalog;
+
+    // Returned reference stays identical until state/research/cats/shops change, so ReplicaModExtras skips re-encoding.
+    public object? Publish(World world) => Volatile.Read(ref _networkSnapshot);
 
     public void Ready(World world, bool fromSave)
     {
@@ -118,18 +121,26 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
         {
             switch (cmd)
             {
-                case SyncSettingsCommand s:
+                case SyncSettingsCommand s when cmd.Seat == 0:
                     _notifyOnReady = s.NotifyOnReady;
                     if (_requireResearchedRecipes != s.RequireResearchedRecipes)
                     {
                         _requireResearchedRecipes = s.RequireResearchedRecipes;
                         changed = true;
                     }
-                    _autoEquipOnCollect = s.AutoEquipOnCollect;
-                    _priceMultiplier = double.IsFinite(s.PriceMultiplier) ? Math.Clamp(s.PriceMultiplier, 0.1, 5.0) : OrderRules.ServiceMarkupFactor;
-                    _timeMultiplier = double.IsFinite(s.TimeMultiplier) ? Math.Clamp(s.TimeMultiplier, 0.05, 5.0) : OrderRules.DefaultTimeMultiplier;
-                    _seriesExtraFactor = double.IsFinite(s.SeriesExtraFactor) ? Math.Clamp(s.SeriesExtraFactor, 0.0, 1.0) : OrderRules.DefaultSeriesExtraFactor;
-                    _maxQuantityPerLine = Math.Clamp(s.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity);
+                    double newPrice = double.IsFinite(s.PriceMultiplier) ? Math.Clamp(s.PriceMultiplier, 0.1, 5.0) : OrderRules.ServiceMarkupFactor;
+                    double newTime = double.IsFinite(s.TimeMultiplier) ? Math.Clamp(s.TimeMultiplier, 0.05, 5.0) : OrderRules.DefaultTimeMultiplier;
+                    double newSeries = double.IsFinite(s.SeriesExtraFactor) ? Math.Clamp(s.SeriesExtraFactor, 0.0, 1.0) : OrderRules.DefaultSeriesExtraFactor;
+                    int newMaxQty = Math.Clamp(s.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity);
+                    if (Math.Abs(_priceMultiplier - newPrice) > 1e-6 || Math.Abs(_timeMultiplier - newTime) > 1e-6
+                        || Math.Abs(_seriesExtraFactor - newSeries) > 1e-6 || _maxQuantityPerLine != newMaxQty)
+                    {
+                        _priceMultiplier = newPrice;
+                        _timeMultiplier = newTime;
+                        _seriesExtraFactor = newSeries;
+                        _maxQuantityPerLine = newMaxQty;
+                        changed = true;
+                    }
                     int newConcurrent = Math.Clamp(s.ConcurrentOrdersPerArtisan, 1, 20);
                     if (_concurrentOrdersPerArtisan != newConcurrent)
                     {
@@ -144,7 +155,7 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
                         changed |= PruneHistory();
                     break;
 
-                case ClearHistoryCommand:
+                case ClearHistoryCommand when cmd.Seat == 0:
                     changed |= ClearFinishedHistory();
                     break;
 
@@ -172,9 +183,6 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
     public void SlowWorld(World world)
     {
         double now = world.GameHours;
-        long researchVer = world.Research.Version;
-        long cats = world.Players.Factions.Count > 0 ? world.Players.Factions[0].Money : 0;
-
         bool changed = false;
 
         // Handle Meitou time-cheat rewind (and big jumps) cleanly so queues never stall.
@@ -198,7 +206,8 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
             changed |= RefreshSquadTrades(world);
         }
 
-        if (changed || _dirty || researchVer != _lastPublishedResearchVersion || _requireResearchedRecipes != _lastPublishedRequireResearch || cats != _lastPublishedCats)
+        long sig = ComputeWorldSignature(world);
+        if (changed || _dirty || sig != _lastSnapshotSig || _requireResearchedRecipes != _lastPublishedRequireResearch)
             PublishUiState(world);
     }
 
@@ -212,7 +221,7 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
 
         if (!_activeByArtisan.TryGetValue(lastingId.Value, out var orderIds) || orderIds.Count == 0) return;
 
-        bool lostAny = false;
+        var notifiedFactions = new HashSet<int>();
         string artisanName = cold.Name;
 
         // Copy because status updates remove from _activeByArtisan.
@@ -228,15 +237,17 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
             if (!order.DeathNotified)
             {
                 order.DeathNotified = true;
-                lostAny = true;
+                notifiedFactions.Add(order.OwnerFactionIndex);
             }
 
             MoveOrderToHistory(order);
         }
 
-        if (lostAny)
+        if (notifiedFactions.Count > 0)
         {
-            world.Post($"{artisanName}: {_locale.Get("artisan.death")}");
+            string msg = $"{artisanName}: {_locale.Get("artisan.death")}";
+            foreach (int fIdx in notifiedFactions)
+                PostToFaction(world, fIdx, msg);
             if (_autoPruneHistory) PruneHistory();
             _dirty = true;
         }
@@ -251,6 +262,7 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
         foreach (var (_, o) in _orders)
         {
             h.Add(o.OrderId);
+            h.Add(o.OwnerFactionIndex);
             h.Add(o.ArtisanLastingId);
             h.Add((int)o.Trade);
             h.Add((int)o.Status);
@@ -306,19 +318,34 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
 
     bool HandlePlaceOrder(World world, PlaceOrderCommand cmd)
     {
-        if (cmd.Lines.Count == 0) return false;
-        if (!world.Characters.TryResolveNext(cmd.Artisan, out int artisanSlot)) return false;
-        if (world.Characters.Cold(artisanSlot) is not { } artisanCold || artisanCold.Medical?.Dead == true) return false;
+        if (cmd.Lines.Count == 0 || cmd.Lines.Count > OrderRules.MaxLinesPerOrder) return false;
+        if (cmd.Trade is not (ArtisanTrade.Armour or ArtisanTrade.Weapon)) return false;
 
-        var (canArmour, canWeapon) = CatalogCache.DetectTrades(world, artisanCold, _population);
-        bool tradeOk = cmd.Trade == ArtisanTrade.Armour ? canArmour : cmd.Trade == ArtisanTrade.Weapon && canWeapon;
-        if (!tradeOk)
+        if (!TryResolveActor(world, cmd, cmd.Buyer, out int buyerSlot, out _, out var playerFaction))
         {
-            world.Post(_locale.Get("artisan.invalid"));
+            world.Post(cmd, _locale.Get("artisan.invalid"));
             return false;
         }
 
-        var research = world.Research;
+        if (!world.Characters.TryResolveNext(cmd.Artisan, out int artisanSlot)) return false;
+        if (world.Characters.Cold(artisanSlot) is not { } artisanCold || !IsAliveAndConscious(artisanCold) || artisanCold.IsPlayer)
+            return false;
+
+        if (!IsNear(world, buyerSlot, artisanSlot))
+        {
+            world.Post(cmd, _locale.Get("artisan.invalid"));
+            return false;
+        }
+
+        var (canArmour, canWeapon) = CatalogCache.DetectTrades(world, artisanCold, _population);
+        bool tradeOk = cmd.Trade == ArtisanTrade.Armour ? canArmour : canWeapon;
+        if (!tradeOk)
+        {
+            world.Post(cmd, _locale.Get("artisan.invalid"));
+            return false;
+        }
+
+        var research = playerFaction.Research;
         var builtLines = new List<OrderLine>(cmd.Lines.Count);
         long computedTotal = 0;
         double totalDuration = 0;
@@ -327,31 +354,59 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
         {
             if (input.Quantity < OrderRules.MinQuantity || input.Quantity > _maxQuantityPerLine)
             {
-                world.Post(_locale.Get("artisan.invalid"));
+                world.Post(cmd, _locale.Get("artisan.invalid"));
                 return false;
             }
 
             if (_population.Db.Find(input.RecordId) is not { } rec)
             {
-                world.Post(_locale.Get("artisan.invalid"));
+                world.Post(cmd, _locale.Get("artisan.invalid"));
                 return false;
             }
 
             bool isWeapon = cmd.Trade == ArtisanTrade.Weapon;
+            if (input.IsWeapon != isWeapon) return false;
             if (isWeapon && rec.Type != FcsRecordType.Weapon) return false;
             if (!isWeapon && rec.Type != FcsRecordType.Armour) return false;
+
+            // Validate armour quality or weapon grade against server whitelist to prevent crafted stat injection.
+            if (isWeapon)
+            {
+                bool gradeValid = false;
+                foreach (var wg in _catalog.WeaponGrades)
+                {
+                    if (wg.ManufacturerId == input.ManufacturerId && wg.ModelId == input.ModelId && wg.Level == input.WeaponLevel)
+                    {
+                        gradeValid = true;
+                        break;
+                    }
+                }
+                if (!gradeValid)
+                {
+                    world.Post(cmd, _locale.Get("artisan.invalid"));
+                    return false;
+                }
+            }
+            else
+            {
+                if (!OrderRules.ArmourGrades.Contains(input.ArmourQuality))
+                {
+                    world.Post(cmd, _locale.Get("artisan.invalid"));
+                    return false;
+                }
+            }
 
             var craftKind = isWeapon ? Meitou.Data.Gameplay.Construction.CraftKind.Weapon : Meitou.Data.Gameplay.Construction.CraftKind.Armour;
             if (_requireResearchedRecipes && !research.UnlockedCrafts.Contains((craftKind, input.RecordId)))
             {
-                world.Post(_locale.Get("artisan.invalid"));
+                world.Post(cmd, _locale.Get("artisan.invalid"));
                 return false;
             }
 
             int baseValue = _catalog.ComputeBaseValue(input.RecordId, isWeapon, input.ArmourQuality, input.ManufacturerId, input.WeaponLevel);
             if (baseValue <= 0)
             {
-                world.Post(_locale.Get("artisan.invalid"));
+                world.Post(cmd, _locale.Get("artisan.invalid"));
                 return false;
             }
 
@@ -380,21 +435,20 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
             totalDuration += lineDuration;
         }
 
-        // Guard against stale quotes (price changed before click arrived).
-        if (cmd.ExpectedTotal > 0 && computedTotal != cmd.ExpectedTotal)
+        // Strict server-side price confirmation (prevents stale quotes or tampered totals).
+        if (computedTotal <= 0 || cmd.ExpectedTotal != computedTotal)
         {
-            world.Post(_locale.Get("artisan.changed"));
+            world.Post(cmd, _locale.Get("artisan.changed"));
             return false;
         }
 
-        var playerFaction = world.Players.Factions[0];
         if (playerFaction.Money < computedTotal)
         {
-            world.Post(_locale.Get("artisan.funds"));
+            world.Post(cmd, _locale.Get("artisan.funds"));
             return false;
         }
 
-        // Debit atomically before registering order.
+        // Debit atomically from the buyer's own faction before registering order.
         playerFaction.Money -= computedTotal;
 
         var lastingId = world.LastingIds.GetOrGive(cmd.Artisan);
@@ -413,6 +467,7 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
         var order = new ArtisanOrder
         {
             OrderId = _nextOrderId++,
+            OwnerFactionIndex = playerFaction.Index,
             ArtisanLastingId = lastingId.Value,
             ArtisanName = artisanCold.Name,
             Trade = cmd.Trade,
@@ -433,8 +488,27 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
     {
         if (!_orders.TryGetValue(cmd.OrderId, out var order)) return false;
         if (order.Status != OrderStatus.Ready) return false;
-        if (!world.Characters.TryResolveNext(cmd.Collector, out int collectorSlot)) return false;
-        if (world.Characters.Cold(collectorSlot) is not { Inventory: { } inventory } collectorCold) return false;
+
+        if (!TryResolveActor(world, cmd, cmd.Collector, out int collectorSlot, out var collectorCold, out var playerFaction))
+            return false;
+        if (collectorCold.Inventory is not { } inventory) return false;
+
+        if (!OwnsOrder(world, order, playerFaction))
+            return false;
+
+        if (!world.Characters.TryResolveNext(cmd.Artisan, out int artisanSlot)) return false;
+        if (world.Characters.Cold(artisanSlot) is not { } artisanCold || !IsAliveAndConscious(artisanCold) || artisanCold.IsPlayer)
+            return false;
+
+        var artisanLastingId = world.LastingIds.GetOrGive(cmd.Artisan);
+        if (artisanLastingId.Value != order.ArtisanLastingId)
+            return false;
+
+        if (!IsNear(world, collectorSlot, artisanSlot))
+        {
+            world.Post(cmd, _locale.Get("artisan.invalid"));
+            return false;
+        }
 
         bool deliveredAny = false;
         bool equippedAny = false;
@@ -462,9 +536,8 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
                     break;
                 }
 
-                // Try equipping directly into a free equipment slot first (weapon back/hip, armour head/body/legs/boots/shirt)
-                // when enabled, then fall back to main/backpack grids.
-                if (_autoEquipOnCollect && InventoryCommands.TryEquip(inventory, item, collectorCold))
+                // Uses the collecting player's personal AutoEquip choice without touching server state.
+                if (cmd.AutoEquip && InventoryCommands.TryEquip(inventory, item, collectorCold))
                 {
                     delivered++;
                     equippedAny = true;
@@ -491,9 +564,9 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
             CharacterRefresh.Refresh(_population, collectorCold, CharacterRefreshKind.Equipment);
 
         if (missingAny)
-            world.Post(_locale.Get("artisan.missing"));
+            world.Post(cmd, _locale.Get("artisan.missing"));
         else if (partialAny)
-            world.Post(_locale.Get("artisan.partial"));
+            world.Post(cmd, _locale.Get("artisan.partial"));
 
         if (order.TotalRemaining == 0)
         {
@@ -509,38 +582,50 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
 
     bool HandleTransferWorkshop(World world, TransferWorkshopCommand cmd)
     {
+        if (cmd.ExpectedTrade is not (ArtisanTrade.Armour or ArtisanTrade.Weapon)) return false;
+
+        var playerFaction = ResolveSenderFaction(world, cmd);
+        if (playerFaction is null) return false;
+
         if (!_activeByArtisan.TryGetValue(cmd.OldArtisanLastingId, out var oldOrderIds) || oldOrderIds.Count == 0)
             return false;
 
         if (!world.Characters.TryResolveNext(cmd.NewArtisan, out int slot)) return false;
-        if (world.Characters.Cold(slot) is not { } cold || cold.Medical?.Dead == true) return false;
+        if (world.Characters.Cold(slot) is not { } cold || !IsAliveAndConscious(cold) || cold.IsPlayer) return false;
 
         var (canArmour, canWeapon) = CatalogCache.DetectTrades(world, cold, _population);
-        bool tradeOk = cmd.ExpectedTrade == ArtisanTrade.Armour ? canArmour : cmd.ExpectedTrade == ArtisanTrade.Weapon && canWeapon;
+        bool tradeOk = cmd.ExpectedTrade == ArtisanTrade.Armour ? canArmour : canWeapon;
         if (!tradeOk)
         {
-            world.Post(_locale.Get("import.artisan.unavailable"));
+            world.Post(cmd, _locale.Get("import.artisan.unavailable"));
             return false;
         }
 
         var newLastingId = world.LastingIds.GetOrGive(cmd.NewArtisan);
-        if (_activeByArtisan.TryGetValue(newLastingId.Value, out var existing) && existing.Count > 0)
+        if (_activeByArtisan.TryGetValue(newLastingId.Value, out var existing))
         {
-            world.Post(_locale.Get("import.artisan.unavailable"));
-            return false;
+            foreach (long id in existing)
+            {
+                if (_orders.TryGetValue(id, out var eo) && OwnsOrder(world, eo, playerFaction))
+                {
+                    world.Post(cmd, _locale.Get("import.artisan.unavailable"));
+                    return false;
+                }
+            }
         }
 
         var transferred = new List<long>();
         foreach (long id in oldOrderIds.ToList())
         {
             if (!_orders.TryGetValue(id, out var order) || order.Status != OrderStatus.Suspended) continue;
+            if (!OwnsOrder(world, order, playerFaction)) continue;
             if (order.Trade != cmd.ExpectedTrade) continue;
             transferred.Add(id);
         }
 
         if (transferred.Count == 0)
         {
-            world.Post(_locale.Get("import.artisan.unavailable"));
+            world.Post(cmd, _locale.Get("import.artisan.unavailable"));
             return false;
         }
 
@@ -580,7 +665,7 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
             IndexOrder(order);
         }
 
-        world.Post(_locale.Get("import.artisan.done"));
+        world.Post(cmd, _locale.Get("import.artisan.done"));
         return true;
     }
 
@@ -592,7 +677,6 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
 
         foreach (var (artisanId, queue) in _pendingWorkByArtisan.ToList())
         {
-            // Clean stale entries first.
             for (int i = queue.Count - 1; i >= 0; i--)
             {
                 if (!_orders.TryGetValue(queue[i], out var o) || !OrderRules.IsPendingWork(o.Status))
@@ -602,8 +686,6 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
                 }
             }
 
-            // Advance up to _concurrentOrdersPerArtisan orders simultaneously, handling fast-forward jumps
-            // by freeing the earliest finishing slot and feeding the next queued order at that exact timestamp.
             bool progressed = true;
             while (progressed && queue.Count > 0)
             {
@@ -615,7 +697,6 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
                         inProd.Add(o);
                 }
 
-                // Promote queued orders into open slots immediately.
                 if (inProd.Count < _concurrentOrdersPerArtisan)
                 {
                     foreach (long id in queue)
@@ -630,7 +711,6 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
                     }
                 }
 
-                // Complete any finished in-production orders, earliest finish first.
                 ArtisanOrder? earliestDone = null;
                 double earliestFinish = double.PositiveInfinity;
                 foreach (var o in inProd)
@@ -654,10 +734,10 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
                     if (_notifyOnReady && !earliestDone.ReadyNotified)
                     {
                         earliestDone.ReadyNotified = true;
-                        world.Post(_locale.Format("artisan.notification", "{artisan}", earliestDone.ArtisanName));
+                        PostToFaction(world, earliestDone.OwnerFactionIndex,
+                            _locale.Format("artisan.notification", "{artisan}", earliestDone.ArtisanName));
                     }
 
-                    // Immediately start next queued order at the exact freed timestamp if a slot is actually open.
                     if (inProd.Count - 1 < _concurrentOrdersPerArtisan)
                     {
                         foreach (long id in queue)
@@ -676,6 +756,86 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
         }
 
         return changed;
+    }
+
+    static bool IsAliveAndConscious(CharacterCold cold) =>
+        cold.Medical?.Dead != true && cold.Medical?.Unconscious != true;
+
+    static bool IsNear(World world, int slotA, int slotB)
+    {
+        Vector3 a = world.Characters.Next[slotA].Position;
+        Vector3 b = world.Characters.Next[slotB].Position;
+        float dx = a.X - b.X;
+        float dz = a.Z - b.Z;
+        float dy = MathF.Abs(a.Y - b.Y);
+        return (dx * dx + dz * dz) <= OrderRules.InteractionRange * OrderRules.InteractionRange
+            && dy <= OrderRules.InteractionHeightRange;
+    }
+
+    static PlayerFaction? ResolveSenderFaction(World world, SimCommand cmd)
+    {
+        var seat = world.Players.SeatOf(cmd);
+        if (seat is not null && seat.Faction.Exists) return seat.Faction;
+        if (cmd.Seat > 0) return null;
+        return world.Players.Factions.Count > 0 ? world.Players.Factions[0] : null;
+    }
+
+    static bool TryResolveActor(
+        World world,
+        SimCommand cmd,
+        CharacterId actorId,
+        out int slot,
+        out CharacterCold cold,
+        out PlayerFaction faction)
+    {
+        slot = -1;
+        cold = null!;
+        faction = null!;
+
+        if (!world.Characters.TryResolveNext(actorId, out slot)) return false;
+        if (world.Characters.Cold(slot) is not { } found || !IsAliveAndConscious(found)) return false;
+
+        var seat = world.Players.SeatOf(cmd);
+        if (seat is not null && seat.Faction.Exists)
+        {
+            if (!seat.Faction.Includes(found)) return false;
+            cold = found;
+            faction = seat.Faction;
+            return true;
+        }
+
+        if (cmd.Seat > 0) return false;
+        if (world.Players.Of(found.Faction) is { } ownFaction)
+        {
+            cold = found;
+            faction = ownFaction;
+            return true;
+        }
+
+        if (found.IsPlayer && world.Players.Factions.Count > 0)
+        {
+            cold = found;
+            faction = world.Players.Factions[0];
+            return true;
+        }
+
+        return false;
+    }
+
+    static bool OwnsOrder(World world, ArtisanOrder order, PlayerFaction faction)
+    {
+        if (order.OwnerFactionIndex == faction.Index) return true;
+        return order.OwnerFactionIndex < 0 && world.Players.Factions.Count > 0 && world.Players.Factions[0] == faction;
+    }
+
+    static void PostToFaction(World world, int ownerFactionIndex, string message)
+    {
+        var target = ownerFactionIndex >= 0 ? world.Players.Of(ownerFactionIndex) : null;
+        target ??= world.Players.Factions.Count > 0 ? world.Players.Factions[0] : null;
+        if (target is not null)
+            world.Post(target, message);
+        else
+            world.Post(message);
     }
 
     void SuspendActiveOrdersForImport(double now)
@@ -804,11 +964,11 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
     {
         if (_historyIds.Count == 0) return false;
 
-        _historyIds.Sort(); // Oldest order IDs first.
+        _historyIds.Sort();
         bool removed = false;
 
-        // 1. Per-artisan history cap.
-        var perArtisanCounts = new Dictionary<ulong, int>();
+        // 1. Per-(artisan, ownerFaction) history cap so one faction doesn't wipe another's history.
+        var perKeyCounts = new Dictionary<(ulong Artisan, int Faction), int>();
         for (int i = _historyIds.Count - 1; i >= 0; i--)
         {
             long id = _historyIds[i];
@@ -819,8 +979,9 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
                 continue;
             }
 
-            int count = perArtisanCounts.GetValueOrDefault(order.ArtisanLastingId) + 1;
-            perArtisanCounts[order.ArtisanLastingId] = count;
+            var key = (order.ArtisanLastingId, order.OwnerFactionIndex);
+            int count = perKeyCounts.GetValueOrDefault(key) + 1;
+            perKeyCounts[key] = count;
             if (count > _maxHistoryPerArtisan)
             {
                 _orders.Remove(id);
@@ -843,13 +1004,12 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
 
     bool RefreshSquadTrades(World world)
     {
-        int playerFaction = _population.PlayerFactionOf(world);
         int shopCount = 0;
         bool added = false;
 
         foreach (var squad in world.Squads.All)
         {
-            if (squad.Shop is null || squad.Faction == playerFaction) continue;
+            if (squad.Shop is null || world.Players.Of(squad.Faction) is not null) continue;
             shopCount++;
             if (!_squadTradesCache.ContainsKey(squad.Id))
             {
@@ -867,56 +1027,119 @@ public sealed class OrderSystem : ITickSystem, IStateHashed, IModSaveData, IWorl
         return added;
     }
 
+    static long ComputeWorldSignature(World world)
+    {
+        unchecked
+        {
+            long h = 17;
+            h = h * 31 + world.Players.Factions.Count;
+            foreach (var pf in world.Players.Factions)
+            {
+                if (!pf.Exists) continue;
+                h = h * 31 + pf.Index;
+                h = h * 31 + pf.Money;
+                h = h * 31 + pf.Research.Version;
+            }
+            return h;
+        }
+    }
+
     void PublishUiState(World world)
     {
         double now = world.GameHours;
-        var active = new List<OrderView>();
-        var history = new List<OrderView>(_historyIds.Count);
-        var workshopsMap = new SortedDictionary<(ulong, ArtisanTrade), (string Name, int Count, int Remaining)>();
-        int readyCount = 0;
+        _uiVersion++;
 
-        foreach (var (_, orderIds) in _activeByArtisan)
+        var tradesSnapshot = new Dictionary<int, (bool Armour, bool Weapon)>(_squadTradesCache);
+        var rules = new ServerOrderRules(
+            _requireResearchedRecipes,
+            (float)_priceMultiplier,
+            (float)_timeMultiplier,
+            (float)_seriesExtraFactor,
+            _maxQuantityPerLine,
+            _concurrentOrdersPerArtisan);
+
+        var factionsDict = new Dictionary<int, FactionOrderSnapshot>(world.Players.Factions.Count);
+
+        foreach (var pf in world.Players.Factions)
         {
-            foreach (long id in orderIds)
-            {
-                if (!_orders.TryGetValue(id, out var o)) continue;
-                var view = ToView(o, now);
-                active.Add(view);
+            if (!pf.Exists) continue;
 
-                if (o.Status == OrderStatus.Ready) readyCount++;
-                if (o.Status == OrderStatus.Suspended)
+            var active = new List<OrderView>();
+            var history = new List<OrderView>();
+            var workshopsMap = new SortedDictionary<(ulong, ArtisanTrade), (string Name, int Count, int Remaining)>();
+            int readyCount = 0;
+
+            foreach (var (_, orderIds) in _activeByArtisan)
+            {
+                foreach (long id in orderIds)
                 {
-                    var key = (o.ArtisanLastingId, o.Trade);
-                    var prev = workshopsMap.GetValueOrDefault(key);
-                    workshopsMap[key] = (o.ArtisanName, prev.Count + 1, prev.Remaining + o.TotalRemaining);
+                    if (!_orders.TryGetValue(id, out var o) || !OwnsOrder(world, o, pf)) continue;
+                    active.Add(ToView(o, now));
+
+                    if (o.Status == OrderStatus.Ready) readyCount++;
+                    if (o.Status == OrderStatus.Suspended)
+                    {
+                        var key = (o.ArtisanLastingId, o.Trade);
+                        var prev = workshopsMap.GetValueOrDefault(key);
+                        workshopsMap[key] = (o.ArtisanName, prev.Count + 1, prev.Remaining + o.TotalRemaining);
+                    }
                 }
             }
+
+            for (int i = _historyIds.Count - 1; i >= 0; i--)
+            {
+                if (_orders.TryGetValue(_historyIds[i], out var o) && OwnsOrder(world, o, pf))
+                    history.Add(ToView(o, now));
+            }
+
+            var workshops = new List<ImportedWorkshopView>(workshopsMap.Count);
+            foreach (var ((oldId, trade), info) in workshopsMap)
+                workshops.Add(new ImportedWorkshopView(oldId, info.Name, trade, info.Count, info.Remaining));
+
+            var armEntries = _catalog.GetEntries(pf.Research, ArtisanTrade.Armour, _requireResearchedRecipes);
+            var wepEntries = _catalog.GetEntries(pf.Research, ArtisanTrade.Weapon, _requireResearchedRecipes);
+            var armIds = armEntries.Select(e => e.RecordId).ToList();
+            var wepIds = wepEntries.Select(e => e.RecordId).ToList();
+            var summary = new OrderStoreSummary(active.Count, readyCount, history.Count, workshops.Count);
+
+            factionsDict[pf.Index] = new FactionOrderSnapshot(
+                pf.Index,
+                pf.Money,
+                pf.Research.Version,
+                armIds,
+                wepIds,
+                active,
+                history,
+                workshops,
+                summary);
         }
 
-        // Newest history first for UI convenience.
-        for (int i = _historyIds.Count - 1; i >= 0; i--)
+        var netSnapshot = new OrderNetworkSnapshot(_uiVersion, now, rules, tradesSnapshot, factionsDict);
+        Volatile.Write(ref _networkSnapshot, netSnapshot);
+
+        // Keep UiState updated for local singleplayer/host convenience.
+        if (world.Players.Factions.Count > 0)
         {
-            if (_orders.TryGetValue(_historyIds[i], out var o))
-                history.Add(ToView(o, now));
+            var pf0 = world.Players.Factions[0];
+            var f0Snap = netSnapshot.ForFaction(pf0.Index);
+            var arm0 = _catalog.GetEntries(pf0.Research, ArtisanTrade.Armour, _requireResearchedRecipes);
+            var wep0 = _catalog.GetEntries(pf0.Research, ArtisanTrade.Weapon, _requireResearchedRecipes);
+            Volatile.Write(ref _uiState, new UiOrderState(
+                now,
+                arm0,
+                wep0,
+                tradesSnapshot,
+                f0Snap?.ActiveOrders ?? [],
+                f0Snap?.HistoryOrders ?? [],
+                f0Snap?.ImportedWorkshops ?? [],
+                f0Snap?.Summary ?? new(0, 0, 0, 0),
+                pf0.Money,
+                _uiVersion));
         }
 
-        var workshops = new List<ImportedWorkshopView>(workshopsMap.Count);
-        foreach (var ((oldId, trade), info) in workshopsMap)
-            workshops.Add(new ImportedWorkshopView(oldId, info.Name, trade, info.Count, info.Remaining));
-
-        long cats = world.Players.Factions.Count > 0 ? world.Players.Factions[0].Money : 0;
-        var summary = new OrderStoreSummary(active.Count, readyCount, history.Count, workshops.Count);
-        var research = world.Research;
-        var armourCatalog = _catalog.GetEntries(research, ArtisanTrade.Armour, _requireResearchedRecipes);
-        var weaponCatalog = _catalog.GetEntries(research, ArtisanTrade.Weapon, _requireResearchedRecipes);
-        var tradesSnapshot = new Dictionary<int, (bool Armour, bool Weapon)>(_squadTradesCache);
-
-        _lastPublishedResearchVersion = research.Version;
+        _lastSnapshotSig = ComputeWorldSignature(world);
         _lastPublishedRequireResearch = _requireResearchedRecipes;
-        _lastPublishedCats = cats;
-        _uiVersion++;
         _dirty = false;
-        Volatile.Write(ref _uiState, new UiOrderState(now, armourCatalog, weaponCatalog, tradesSnapshot, active, history, workshops, summary, cats, _uiVersion));
     }
 
     static OrderView ToView(ArtisanOrder o, double now)

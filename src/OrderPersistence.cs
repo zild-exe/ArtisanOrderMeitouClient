@@ -9,7 +9,7 @@ namespace BlacksmithOrdersMeitou;
 public static class OrderPersistence
 {
     const uint Magic = 0x424F4D31; // "BOM1"
-    const ushort FormatVersion = 1;
+    const ushort FormatVersion = 2;
     const int MaxOrdersSafetyCap = 50_000;
     const int MaxLinesPerOrder = 256;
     const int MaxRecordBytes = 1024 * 1024;
@@ -55,7 +55,7 @@ public static class OrderPersistence
 
         uint magic = br.ReadUInt32();
         ushort version = br.ReadUInt16();
-        if (magic != Magic || version != FormatVersion)
+        if (magic != Magic || version is not (1 or FormatVersion))
             return new LoadedData(1, 0, orders, 1);
 
         long nextOrderId = br.ReadInt64();
@@ -83,7 +83,7 @@ public static class OrderPersistence
             }
 
             byte[] payload = br.ReadBytes(recordLength);
-            if (TryReadOrder(payload, out var order) && order is not null)
+            if (TryReadOrder(payload, version, out var order) && order is not null)
             {
                 orders.Add(order);
                 if (order.OrderId > maxSeenId) maxSeenId = order.OrderId;
@@ -115,6 +115,7 @@ public static class OrderPersistence
         if (o.DeathNotified) flags |= 2;
         if (o.IsImportedWorkshop) flags |= 4;
         w.Write(flags);
+        w.Write(o.OwnerFactionIndex);
 
         w.Write(o.Lines.Count);
         foreach (var l in o.Lines)
@@ -135,7 +136,7 @@ public static class OrderPersistence
         }
     }
 
-    static bool TryReadOrder(byte[] payload, out ArtisanOrder? order)
+    static bool TryReadOrder(byte[] payload, ushort version, out ArtisanOrder? order)
     {
         order = null;
         try
@@ -155,6 +156,7 @@ public static class OrderPersistence
             double remainingSuspended = r.ReadDouble();
             long totalPaid = r.ReadInt64();
             byte flags = r.ReadByte();
+            int ownerFactionIndex = version >= 2 ? r.ReadInt32() : -1;
 
             int lineCount = r.ReadInt32();
             if (orderId <= 0 || trade is not (ArtisanTrade.Armour or ArtisanTrade.Weapon)) return false;
@@ -208,6 +210,7 @@ public static class OrderPersistence
             order = new ArtisanOrder
             {
                 OrderId = orderId,
+                OwnerFactionIndex = ownerFactionIndex,
                 ArtisanLastingId = artisanId,
                 ArtisanName = artisanName,
                 Trade = trade,

@@ -30,6 +30,10 @@ public static class OrderRules
     public const int MinQuantity = 1;
     public const int MaxQuantity = 10;
     public const int HardMaxQuantity = 50;
+    public const int MaxLinesPerOrder = 50;
+    public const int MaxStringLength = 128;
+    public const float InteractionRange = 35f;
+    public const float InteractionHeightRange = 12f;
     public const double ServiceMarkupFactor = 1.25;
     public const double DefaultTimeMultiplier = 1.0;
     public const double DefaultSeriesExtraFactor = 0.75;
@@ -154,6 +158,7 @@ public sealed class OrderLine
 public sealed class ArtisanOrder
 {
     public long OrderId { get; init; }
+    public int OwnerFactionIndex { get; set; } = -1;
     public ulong ArtisanLastingId { get; set; }
     public string ArtisanName { get; set; } = "";
     public ArtisanTrade Trade { get; init; }
@@ -235,3 +240,53 @@ public sealed record OrderStoreSummary(
     int ReadyOrders,
     int HistoryOrders,
     int SuspendedWorkshops);
+
+/// <summary>
+/// Server-enforced rules published alongside order snapshots so joined multiplayer clients
+/// always display accurate server prices, crafting durations, and quantity limits.
+/// </summary>
+public sealed record ServerOrderRules(
+    bool RequireResearchedRecipes,
+    float PriceMultiplier,
+    float TimeMultiplier,
+    float SeriesExtraFactor,
+    int MaxQuantityPerLine,
+    int ConcurrentOrdersPerArtisan);
+
+/// <summary>
+/// Per-faction view sent inside <see cref="OrderNetworkSnapshot"/> so each player sees their own
+/// Cats, unlocked blueprints, active orders, history, and suspended import workshops.
+/// </summary>
+public sealed record FactionOrderSnapshot(
+    int FactionIndex,
+    long PlayerCats,
+    long ResearchVersion,
+    IReadOnlyList<string> UnlockedArmourIds,
+    IReadOnlyList<string> UnlockedWeaponIds,
+    IReadOnlyList<OrderView> ActiveOrders,
+    IReadOnlyList<OrderView> HistoryOrders,
+    IReadOnlyList<ImportedWorkshopView> ImportedWorkshops,
+    OrderStoreSummary Summary);
+
+/// <summary>
+/// Immutable snapshot published via ISnapshotSource and replicated to multiplayer clients via RegisterSnapshotExtra.
+/// </summary>
+public sealed class OrderNetworkSnapshot(
+    int version,
+    double gameHours,
+    ServerOrderRules rules,
+    IReadOnlyDictionary<int, (bool Armour, bool Weapon)> squadTrades,
+    IReadOnlyDictionary<int, FactionOrderSnapshot> factions)
+{
+    public int Version { get; } = version;
+    public double GameHours { get; } = gameHours;
+    public ServerOrderRules Rules { get; } = rules;
+    public IReadOnlyDictionary<int, (bool Armour, bool Weapon)> SquadTrades { get; } = squadTrades;
+    public IReadOnlyDictionary<int, FactionOrderSnapshot> Factions { get; } = factions;
+
+    public FactionOrderSnapshot? ForFaction(int factionIndex)
+    {
+        if (Factions.TryGetValue(factionIndex, out var found)) return found;
+        return Factions.Count == 1 ? Factions.Values.First() : null;
+    }
+}

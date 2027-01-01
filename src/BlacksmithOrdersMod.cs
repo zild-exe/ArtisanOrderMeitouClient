@@ -5,6 +5,7 @@ namespace BlacksmithOrdersMeitou;
 
 /// <summary>
 /// MeitouClient native code-mod port of Blacksmith Orders (RE_Kenshi).
+/// Supports singleplayer and multiplayer (API 9 networked commands + snapshot extras).
 /// </summary>
 public sealed class BlacksmithOrdersMod : IMod
 {
@@ -16,6 +17,7 @@ public sealed class BlacksmithOrdersMod : IMod
         var settings = new BlacksmithSettings();
         settings.ClearHistoryAction = () =>
         {
+            // Host-only: ClearHistoryCommand is intentionally NOT registered for remote seats.
             c.Enqueue(new ClearHistoryCommand { Tick = c.Tick });
             c.Log("queued clear completed orders history.");
         };
@@ -26,6 +28,7 @@ public sealed class BlacksmithOrdersMod : IMod
         group.Changed += _ =>
         {
             locale.SetLanguage(settings.Language, c.Language);
+            // Host-only: SyncSettingsCommand is intentionally NOT registered for remote seats.
             c.Enqueue(new SyncSettingsCommand(
                 settings.NotifyOnReady,
                 settings.RequireResearchedRecipes,
@@ -40,6 +43,29 @@ public sealed class BlacksmithOrdersMod : IMod
                 settings.MaxTotalHistory)
             { Tick = c.Tick });
         };
+
+        // Register multiplayer seat commands (API 9). SyncSettingsCommand and ClearHistoryCommand stay unregistered (host-only).
+        c.RegisterCommand("place_order", new PlaceOrderCommandCodec(), static (world, cmd) =>
+            world.Players.SeatOf(cmd) is { Faction.Exists: true } seat
+            && cmd.Lines.Count is > 0 and <= OrderRules.MaxLinesPerOrder
+            && cmd.Trade is ArtisanTrade.Armour or ArtisanTrade.Weapon
+            && cmd.ExpectedTotal > 0
+            && world.Characters.TryResolveNext(cmd.Buyer, out int buyerSlot)
+            && seat.Faction.Includes(world.Characters.Cold(buyerSlot)));
+
+        c.RegisterCommand("collect_order", new CollectOrderCommandCodec(), static (world, cmd) =>
+            world.Players.SeatOf(cmd) is { Faction.Exists: true } seat
+            && cmd.OrderId > 0
+            && world.Characters.TryResolveNext(cmd.Collector, out int colSlot)
+            && seat.Faction.Includes(world.Characters.Cold(colSlot)));
+
+        c.RegisterCommand("transfer_workshop", new TransferWorkshopCommandCodec(), static (world, cmd) =>
+            world.Players.SeatOf(cmd) is { Faction.Exists: true }
+            && cmd.OldArtisanLastingId > 0
+            && cmd.ExpectedTrade is ArtisanTrade.Armour or ArtisanTrade.Weapon);
+
+        // Replicate per-faction order state and server-enforced rules to joined multiplayer clients.
+        c.RegisterSnapshotExtra("orders_state", new OrderNetworkSnapshotCodec());
 
         var catalog = new CatalogCache(c.Data);
         var session = new BlacksmithPanelSession();
@@ -59,6 +85,7 @@ public sealed class BlacksmithOrdersMod : IMod
             locale,
             settings,
             session,
+            catalog,
             icons,
             () => _system);
 
@@ -67,6 +94,6 @@ public sealed class BlacksmithOrdersMod : IMod
             new MeitouPanelOptions(locale.Get("artisan.brand"), BlacksmithPanelRenderer.PanelWidth, BlacksmithPanelRenderer.PanelHeight, Draggable: true, Closable: true, HoldPause: false),
             (hudCtx, canvas, rect) => panelRenderer.Draw(hudCtx, canvas, rect));
 
-        c.Log($"Blacksmith Orders (Meitou port) initialized. Language={locale.ActiveLanguage}");
+        c.Log($"Blacksmith Orders (Meitou port v1.1.0, API 9 MP-safe) initialized. Language={locale.ActiveLanguage}");
     }
 }

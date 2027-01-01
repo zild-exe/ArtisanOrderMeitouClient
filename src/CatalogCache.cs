@@ -39,12 +39,11 @@ public sealed class CatalogCache
     readonly List<WeaponGradeOption> _weaponGrades;
     readonly ConcurrentDictionary<(string RecordId, bool IsWeapon, int ArmourQuality, string MakerId, int WeaponLevel), int> _baseValueCache = new();
 
-    long _cachedResearchVersion = -1;
-    bool _cachedRequireResearch = true;
-    List<CatalogEntry> _armourEntries = [];
-    List<CatalogEntry> _weaponEntries = [];
+    readonly Dictionary<ResearchState, (long Version, List<CatalogEntry> Armour, List<CatalogEntry> Weapons)> _byResearch = new();
     List<CatalogEntry>? _allArmourEntries;
     List<CatalogEntry>? _allWeaponEntries;
+    (int Version, int Faction, ArtisanTrade Trade, long ResearchVer) _replicaCacheKey = (-1, -1, ArtisanTrade.None, -1);
+    List<CatalogEntry> _replicaCachedEntries = [];
 
     public CatalogCache(GameDatabase db)
     {
@@ -64,8 +63,29 @@ public sealed class CatalogCache
             return trade == ArtisanTrade.Weapon ? _allWeaponEntries! : _allArmourEntries!;
         }
 
-        EnsureUpToDate(research);
-        return trade == ArtisanTrade.Weapon ? _weaponEntries : _armourEntries;
+        var cached = GetOrBuildForResearch(research);
+        return trade == ArtisanTrade.Weapon ? cached.Weapons : cached.Armour;
+    }
+
+    public IReadOnlyList<CatalogEntry> BuildEntriesFromIds(int snapshotVersion, int factionIndex, long researchVersion, ArtisanTrade trade, IReadOnlyList<string> ids)
+    {
+        var key = (snapshotVersion, factionIndex, trade, researchVersion);
+        if (key == _replicaCacheKey) return _replicaCachedEntries;
+
+        bool isWeapon = trade == ArtisanTrade.Weapon;
+        var list = new List<CatalogEntry>(ids.Count);
+        foreach (string id in ids)
+        {
+            if (_db.Find(id) is not { } rec) continue;
+            if (isWeapon && rec.Type == FcsRecordType.Weapon)
+                list.Add(new CatalogEntry(rec.StringId, rec.Name, IsWeapon: true, Category: 0));
+            else if (!isWeapon && rec.Type == FcsRecordType.Armour)
+                list.Add(new CatalogEntry(rec.StringId, rec.Name, IsWeapon: false, ClassifyArmourCategory(rec)));
+        }
+
+        _replicaCacheKey = key;
+        _replicaCachedEntries = list;
+        return list;
     }
 
     public int ComputeBaseValue(string recordId, bool isWeapon, int armourQuality, string manufacturerId, int weaponLevel)
@@ -91,11 +111,10 @@ public sealed class CatalogCache
         return value;
     }
 
-    public void EnsureUpToDate(ResearchState research)
+    (long Version, List<CatalogEntry> Armour, List<CatalogEntry> Weapons) GetOrBuildForResearch(ResearchState research)
     {
-        if (research.Version == _cachedResearchVersion && _cachedRequireResearch) return;
-        _cachedResearchVersion = research.Version;
-        _cachedRequireResearch = true;
+        if (_byResearch.TryGetValue(research, out var cached) && cached.Version == research.Version)
+            return cached;
 
         var armour = new List<CatalogEntry>();
         var weapons = new List<CatalogEntry>();
@@ -124,8 +143,9 @@ public sealed class CatalogCache
             return cmp != 0 ? cmp : string.Compare(a.RecordId, b.RecordId, StringComparison.Ordinal);
         });
 
-        _armourEntries = armour;
-        _weaponEntries = weapons;
+        var built = (research.Version, armour, weapons);
+        _byResearch[research] = built;
+        return built;
     }
 
     void EnsureAllCraftableBuilt()

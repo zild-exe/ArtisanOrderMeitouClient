@@ -36,6 +36,7 @@ public sealed class BlacksmithPanelSession
     public ulong ArtisanLastingId { get; private set; }
     public string ArtisanName { get; private set; } = "";
     public CharacterId BuyerId { get; private set; }
+    public int BuyerFactionIndex { get; private set; } = -1;
     public ArtisanTrade Trade { get; private set; }
     public bool CanArmour { get; private set; }
     public bool CanWeapon { get; private set; }
@@ -163,6 +164,7 @@ public sealed class BlacksmithPanelSession
         ArtisanLastingId = npc.LastingId.Value;
         ArtisanName = npc.Name;
         BuyerId = player.Id;
+        BuyerFactionIndex = player.Faction;
         Trade = trade;
         CanArmour = canArmour;
         CanWeapon = canWeapon;
@@ -379,6 +381,7 @@ public sealed class BlacksmithPanelRenderer(
     ModLocale locale,
     BlacksmithSettings settings,
     BlacksmithPanelSession session,
+    CatalogCache catalog,
     ItemIconBridge icons,
     Func<OrderSystem?> getSystem)
 {
@@ -414,14 +417,45 @@ public sealed class BlacksmithPanelRenderer(
         var inner = new UiRect(rect.X + 5f * s, rect.Y + 5f * s, rect.Width - 10f * s, rect.Height - 10f * s);
         ui.Fill(inner, ColTransparent, 0f, ColBrassDim, 1f);
 
+        var net = ctx.Snapshot.Extra<OrderNetworkSnapshot>();
         var sys = getSystem();
-        if (sys is null)
+        UiOrderState? state = null;
+        ServerOrderRules rules;
+
+        if (net is not null && net.ForFaction(session.BuyerFactionIndex) is { } fSnap)
+        {
+            var armCat = catalog.BuildEntriesFromIds(net.Version, fSnap.FactionIndex, fSnap.ResearchVersion, ArtisanTrade.Armour, fSnap.UnlockedArmourIds);
+            var wepCat = catalog.BuildEntriesFromIds(net.Version, fSnap.FactionIndex, fSnap.ResearchVersion, ArtisanTrade.Weapon, fSnap.UnlockedWeaponIds);
+            state = new UiOrderState(
+                net.GameHours,
+                armCat,
+                wepCat,
+                net.SquadTrades,
+                fSnap.ActiveOrders,
+                fSnap.HistoryOrders,
+                fSnap.ImportedWorkshops,
+                fSnap.Summary,
+                fSnap.PlayerCats,
+                net.Version);
+            rules = net.Rules;
+        }
+        else if (sys is not null)
+        {
+            state = sys.UiState;
+            rules = new ServerOrderRules(
+                settings.RequireResearchedRecipes,
+                settings.PriceMultiplier,
+                settings.TimeMultiplier,
+                settings.SeriesExtraFactor,
+                Math.Clamp(settings.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity),
+                Math.Clamp(settings.ConcurrentOrdersPerArtisan, 1, 20));
+        }
+        else
         {
             ui.Text(locale.Get("common.text_unavailable"), inner.X + 24f * s, inner.Y + 24f * s, 14f, ColIvory);
             return;
         }
 
-        var state = sys.UiState;
         session.ReconcileWithState(state.Version);
         long displayedCats = Math.Max(0L, state.PlayerCats - session.PendingPaidCats);
 
@@ -439,13 +473,13 @@ public sealed class BlacksmithPanelRenderer(
         switch (session.Tab)
         {
             case ActivePanelTab.Catalog:
-                DrawCatalog(ui, bodyR, sys, state);
+                DrawCatalog(ui, bodyR, state, rules);
                 break;
             case ActivePanelTab.Basket:
-                DrawBasket(ui, bodyR);
+                DrawBasket(ui, bodyR, rules);
                 break;
             case ActivePanelTab.Confirm:
-                DrawConfirm(ctx, ui, bodyR, state, displayedCats);
+                DrawConfirm(ctx, ui, bodyR, state, rules, displayedCats);
                 break;
             case ActivePanelTab.Orders:
                 DrawOrders(ctx, ui, bodyR, state);
@@ -547,10 +581,9 @@ public sealed class BlacksmithPanelRenderer(
         }
     }
 
-    void DrawCatalog(IMeitouCanvas ui, UiRect area, OrderSystem sys, UiOrderState state)
+    void DrawCatalog(IMeitouCanvas ui, UiRect area, UiOrderState state, ServerOrderRules rules)
     {
         float s = ui.Scale;
-        var catalog = sys.Catalog;
 
         float sideW = 224f * s;
         var sideR = new UiRect(area.X, area.Y, sideW, area.Height);
@@ -628,7 +661,7 @@ public sealed class BlacksmithPanelRenderer(
 
         var basketR = new UiRect(mainX + mainW - 222f * s, y, 222f * s, topH);
         string bLine = $"{locale.Get("artisan.basket")} ({session.BasketUnits})";
-        string bTotal = $"{session.BasketTotal(settings.PriceMultiplier):N0} {locale.Get("artisan.currency")}";
+        string bTotal = $"{session.BasketTotal(rules.PriceMultiplier):N0} {locale.Get("artisan.currency")}";
         if (StyledBasketPill(ui, "open_basket", basketR, bLine, bTotal))
             session.SwitchTab(ActivePanelTab.Basket);
 
@@ -700,7 +733,7 @@ public sealed class BlacksmithPanelRenderer(
         CatalogEntry? dropdownEntry = null;
         int dropdownGradeCount = 0;
 
-        int maxQty = Math.Clamp(settings.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity);
+        int maxQty = Math.Clamp(rules.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity);
         for (int i = startIdx; i < endIdx; i++)
         {
             var entry = filtered[i];
@@ -717,9 +750,9 @@ public sealed class BlacksmithPanelRenderer(
                 : locale.GradeName(gIdx);
 
             int baseVal = catalog.ComputeBaseValue(entry.RecordId, entry.IsWeapon, armourQ, wg?.ManufacturerId ?? "", wg?.Level ?? 0);
-            int unitPrice = OrderRules.UnitPrice(baseVal, settings.PriceMultiplier);
+            int unitPrice = OrderRules.UnitPrice(baseVal, rules.PriceMultiplier);
             string durHint = OrderRules.FormatDuration(
-                OrderRules.SeriesDurationHours(baseVal, qty, settings.TimeMultiplier, settings.SeriesExtraFactor, maxQty),
+                OrderRules.SeriesDurationHours(baseVal, qty, rules.TimeMultiplier, rules.SeriesExtraFactor, maxQty),
                 locale.Get("artisan.hours"), locale.Get("artisan.minutes"), locale.Get("artisan.days"));
 
             // Box-free large 164x94 item image (weapons full view, armours un-squished to inventory footprint).
@@ -763,7 +796,7 @@ public sealed class BlacksmithPanelRenderer(
             if (StyledButton(ui, $"add_{entry.RecordId}", addR, locale.Get("artisan.add"), icon: "gui/icon_cart.png", iconTint: ColGoldText, blockClick: ddIsOpen, tooltip: $"{locale.Get("artisan.duration")} {durHint}"))
             {
                 session.OpenDropdownRecordId = null;
-                AddToBasket(entry, armourQ, wg, baseVal, qualLabel, qty);
+                AddToBasket(entry, armourQ, wg, baseVal, qualLabel, qty, maxQty);
             }
 
             ui.Fill(new UiRect(tableR.X + 10f * s, ry + rowH - 1f, tableR.Width - 20f * s, 1f), ColBrassRule);
@@ -852,7 +885,7 @@ public sealed class BlacksmithPanelRenderer(
         ui.EndScrollWell();
     }
 
-    void AddToBasket(CatalogEntry entry, int armourQuality, WeaponGradeOption? wg, int baseVal, string qualityLabel, int qty)
+    void AddToBasket(CatalogEntry entry, int armourQuality, WeaponGradeOption? wg, int baseVal, string qualityLabel, int qty, int maxQty)
     {
         var key = new BasketItemKey(
             entry.RecordId,
@@ -862,7 +895,7 @@ public sealed class BlacksmithPanelRenderer(
             wg?.ModelId ?? "",
             wg?.Level ?? 0);
 
-        int maxQty = Math.Clamp(settings.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity);
+        maxQty = Math.Clamp(maxQty, 1, OrderRules.HardMaxQuantity);
         var existing = session.Basket.FirstOrDefault(l => l.Key == key);
         if (existing is not null)
         {
@@ -880,7 +913,7 @@ public sealed class BlacksmithPanelRenderer(
         });
     }
 
-    void DrawBasket(IMeitouCanvas ui, UiRect area)
+    void DrawBasket(IMeitouCanvas ui, UiRect area, ServerOrderRules rules)
     {
         float s = ui.Scale;
         float leftW = area.Width * 0.69f;
@@ -920,7 +953,7 @@ public sealed class BlacksmithPanelRenderer(
             float scroll = ui.BeginScrollWell("basket_list", new UiRect(leftCard.X + 1f, listY, leftCard.Width - 2f, listH), session.Basket.Count * rowH + 8f * s);
             float ry = listY + 2f * s - scroll;
 
-            int maxQty = Math.Clamp(settings.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity);
+            int maxQty = Math.Clamp(rules.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity);
             for (int i = 0; i < session.Basket.Count; i++)
             {
                 var line = session.Basket[i];
@@ -940,11 +973,11 @@ public sealed class BlacksmithPanelRenderer(
                 if (StyledButton(ui, $"b_inc_{i}", new UiRect(leftCard.X + 474f * s, ry + 35f * s, 24f * s, 26f * s), "+"))
                     line.Quantity = Math.Min(maxQty, line.Quantity + 1);
 
-                ui.Text($"{line.UnitPrice(settings.PriceMultiplier):N0}", leftCard.X + 516f * s, ry + 40f * s, 11.5f, ColIvory);
-                ui.Text($"{line.TotalPrice(settings.PriceMultiplier):N0}", leftCard.X + 604f * s, ry + 40f * s, 12f, ColGoldText);
+                ui.Text($"{line.UnitPrice(rules.PriceMultiplier):N0}", leftCard.X + 516f * s, ry + 40f * s, 11.5f, ColIvory);
+                ui.Text($"{line.TotalPrice(rules.PriceMultiplier):N0}", leftCard.X + 604f * s, ry + 40f * s, 12f, ColGoldText);
 
                 string lineDur = OrderRules.FormatDuration(
-                    line.DurationHours(settings.TimeMultiplier, settings.SeriesExtraFactor, maxQty),
+                    line.DurationHours(rules.TimeMultiplier, rules.SeriesExtraFactor, maxQty),
                     locale.Get("artisan.hours"), locale.Get("artisan.minutes"), locale.Get("artisan.days"));
                 ui.Text(lineDur, leftCard.X + 698f * s, ry + 40f * s, 11.5f, ColMuted);
 
@@ -970,14 +1003,14 @@ public sealed class BlacksmithPanelRenderer(
         ui.Text(locale.Get("artisan.summary"), rightCard.X + 16f * s, rightCard.Y + 14f * s, 13f, ColGoldText, uppercase: true);
         ui.Fill(new UiRect(rightCard.X + 16f * s, rightCard.Y + 38f * s, rightCard.Width - 32f * s, 1f), ColBrassDim);
 
-        int maxQtySum = Math.Clamp(settings.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity);
-        long total = session.BasketTotal(settings.PriceMultiplier);
+        int maxQtySum = Math.Clamp(rules.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity);
+        long total = session.BasketTotal(rules.PriceMultiplier);
         long baseSum = session.BasketBaseTotal;
         long serviceFee = total - baseSum;
         string durText = OrderRules.FormatDuration(
-            session.BasketHours(settings.TimeMultiplier, settings.SeriesExtraFactor, maxQtySum),
+            session.BasketHours(rules.TimeMultiplier, rules.SeriesExtraFactor, maxQtySum),
             locale.Get("artisan.hours"), locale.Get("artisan.minutes"), locale.Get("artisan.days"));
-        int markupPct = (int)Math.Round((settings.PriceMultiplier - 1.0) * 100.0);
+        int markupPct = (int)Math.Round((rules.PriceMultiplier - 1.0) * 100.0);
         string serviceLabel = markupPct >= 0 ? $"Service (+{markupPct}%)" : $"Service ({markupPct}%)";
 
         float sy = rightCard.Y + 54f * s;
@@ -1013,7 +1046,7 @@ public sealed class BlacksmithPanelRenderer(
         ui.Text(value, rightX - ui.MeasureText(value, 12.5f), y, 12.5f, valCol);
     }
 
-    void DrawConfirm(MeitouHudContext ctx, IMeitouCanvas ui, UiRect area, UiOrderState state, long displayedCats)
+    void DrawConfirm(MeitouHudContext ctx, IMeitouCanvas ui, UiRect area, UiOrderState state, ServerOrderRules rules, long displayedCats)
     {
         float s = ui.Scale;
         if (session.Basket.Count == 0)
@@ -1048,19 +1081,19 @@ public sealed class BlacksmithPanelRenderer(
             ui.Text(ui.FitText(l.Name, 180f * s, 12f), linesBox.X + 132f * s, ly + 28f * s, 12f, ColIvory);
             ui.Text(ui.FitText(l.QualityLabel, 136f * s, 11f), linesBox.X + 318f * s, ly + 29f * s, 11f, ColMuted);
             ui.Text($"x{l.Quantity}", linesBox.X + 460f * s, ly + 28f * s, 12f, ColIvory);
-            ui.Text($"{l.TotalPrice(settings.PriceMultiplier):N0} {locale.Get("artisan.currency")}", linesBox.X + 502f * s, ly + 28f * s, 12f, ColGoldText);
+            ui.Text($"{l.TotalPrice(rules.PriceMultiplier):N0} {locale.Get("artisan.currency")}", linesBox.X + 502f * s, ly + 28f * s, 12f, ColGoldText);
             ui.Fill(new UiRect(linesBox.X + 8f * s, ly + 73f * s, linesBox.Width - 16f * s, 1f), ColBrassRule);
             ly += 76f * s;
         }
         ui.EndScrollWell();
 
-        int maxQtyConf = Math.Clamp(settings.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity);
-        long total = session.BasketTotal(settings.PriceMultiplier);
+        int maxQtyConf = Math.Clamp(rules.MaxQuantityPerLine, 1, OrderRules.HardMaxQuantity);
+        long total = session.BasketTotal(rules.PriceMultiplier);
         long baseSum = session.BasketBaseTotal;
         long serviceFee = total - baseSum;
         bool canAfford = displayedCats >= total;
         string durText = OrderRules.FormatDuration(
-            session.BasketHours(settings.TimeMultiplier, settings.SeriesExtraFactor, maxQtyConf),
+            session.BasketHours(rules.TimeMultiplier, rules.SeriesExtraFactor, maxQtyConf),
             locale.Get("artisan.hours"), locale.Get("artisan.minutes"), locale.Get("artisan.days"));
 
         float sy = linesY + linesH + 26f * s;
@@ -1078,7 +1111,7 @@ public sealed class BlacksmithPanelRenderer(
         ui.Text(durText, leftCard.X + leftCard.Width * 0.56f, sy - 2f * s, 20f, ColGoldText);
         sy += 50f * s;
 
-        int confPct = (int)Math.Round((settings.PriceMultiplier - 1.0) * 100.0);
+        int confPct = (int)Math.Round((rules.PriceMultiplier - 1.0) * 100.0);
         string confServiceLabel = confPct >= 0 ? $"Service (+{confPct}%)" : $"Service ({confPct}%)";
         ui.Text($"{locale.Get("artisan.base")}: {baseSum:N0} {locale.Get("artisan.currency")}   |   {confServiceLabel}: {serviceFee:N0} {locale.Get("artisan.currency")}",
             leftCard.X + 20f * s, sy, 11.5f, ColMuted);
@@ -1130,8 +1163,8 @@ public sealed class BlacksmithPanelRenderer(
                 l.Key.WeaponLevel,
                 l.Quantity)).ToList();
 
-            double estHours = session.BasketHours(settings.TimeMultiplier, settings.SeriesExtraFactor, maxQtyConf);
-            session.AddOptimisticOrder(state.Version, total, estHours, settings.PriceMultiplier, snapshotLines);
+            double estHours = session.BasketHours(rules.TimeMultiplier, rules.SeriesExtraFactor, maxQtyConf);
+            session.AddOptimisticOrder(state.Version, total, estHours, rules.PriceMultiplier, snapshotLines);
             ctx.Enqueue(new PlaceOrderCommand(session.ArtisanId, session.BuyerId, session.Trade, total, inputs) { Tick = context.Tick });
             session.Basket.Clear();
             session.SwitchTab(ActivePanelTab.Orders);
@@ -1261,7 +1294,7 @@ public sealed class BlacksmithPanelRenderer(
                     if (StyledButton(ui, $"col_{order.OrderId}", new UiRect(card.X + card.Width - 166f * s, ry + 10f * s, 150f * s, 28f * s),
                         locale.Get("artisan.collect"), gold: true, icon: "gui/icon_check.png"))
                     {
-                        ctx.Enqueue(new CollectOrderCommand(order.OrderId, session.BuyerId, session.ArtisanId) { Tick = context.Tick });
+                        ctx.Enqueue(new CollectOrderCommand(order.OrderId, session.BuyerId, session.ArtisanId, settings.AutoEquipOnCollect) { Tick = context.Tick });
                     }
                 }
 
