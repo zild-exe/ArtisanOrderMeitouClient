@@ -94,6 +94,6 @@ public sealed class BlacksmithOrdersMod : IMod
             new MeitouPanelOptions(locale.Get("artisan.brand"), BlacksmithPanelRenderer.PanelWidth, BlacksmithPanelRenderer.PanelHeight, Draggable: true, Closable: true, HoldPause: false),
             (hudCtx, canvas, rect) => panelRenderer.Draw(hudCtx, canvas, rect));
 
-        c.Log($"Blacksmith Orders (Meitou port v1.1.0, API 9 MP-safe) initialized. Language={locale.ActiveLanguage}");
+        c.Log($"Blacksmith Orders (Meitou port v2.0.0, API 9 MP-safe) initialized. Language={locale.ActiveLanguage}");
     }
 }
